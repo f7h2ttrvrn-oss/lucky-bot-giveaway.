@@ -1,0 +1,229 @@
+
+import asyncio
+import random
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import Message
+from aiogram.enums import ChatType
+import os
+
+TOKEN = os.getenv("BOT_TOKEN")
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN is missing")
+
+bot = Bot(TOKEN)
+dp = Dispatcher()
+db = sqlite3.connect("lucky.db")
+db.execute("""CREATE TABLE IF NOT EXISTS tickets(
+    chat INTEGER, number INTEGER, user INTEGER, name TEXT
+)""")
+db.commit()
+
+settings = {}
+timers = {}
+
+def cfg(chat):
+    if chat not in settings:
+        settings[chat] = {
+            "active": False, "paused": False,
+            "total": 2000, "maximum": 1000,
+            "next": 1, "silence": False,
+            "minutes": 5, "casino": False
+        }
+    return settings[chat]
+
+async def admin(m):
+    if m.chat.type == ChatType.PRIVATE:
+        return True
+    member = await bot.get_chat_member(m.chat.id, m.from_user.id)
+    return member.status in ("creator", "administrator")
+
+async def silence_winner(chat, user, name, deadline):
+    await asyncio.sleep(max(0, (deadline-datetime.now(timezone.utc)).total_seconds()))
+    c = cfg(chat)
+    if c["silence"] and not c["paused"] and timers.get(chat) == user:
+        c["silence"] = False
+        await bot.send_message(chat, f"🏆 Победитель: {name}!\n5 минут тишины завершились.")
+
+@dp.message(Command("start"))
+async def start(m):
+    await m.answer("🎁 Lucky Bot Giveaway!\nНапиши /help для команд.")
+
+@dp.message(Command("help"))
+async def help(m):
+    await m.answer(
+        "🎁 Lucky Bot Giveaway\n\n"
+        "/tickets_start 2000 1000 — билеты\n"
+        "/tickets_pause — пауза билетов\n"
+        "/tickets_resume — продолжить\n"
+        "/tickets_stop — остановить\n"
+        "/tickets_draw — выбрать победителя\n"
+        "/tickets_status — статистика\n"
+        "/silence_start 5 — конкурс тишины\n"
+        "/silence_stop — остановить\n"
+        "/casino_start — конкурс 777\n"
+        "/casino_stop — остановить\n"
+        "/pause 30 — перерыв на 30 минут\n"
+        "/resume — продолжить"
+    )
+
+@dp.message(Command("tickets_start"))
+async def tickets_start(m):
+    if not await admin(m): return
+    a = (m.text or "").split()
+    try:
+        total = int(a[1]) if len(a)>1 else 2000
+        maximum = int(a[2]) if len(a)>2 else 1000
+        if total < 1 or maximum < 1: raise ValueError
+    except ValueError:
+        return await m.reply("Формат: /tickets_start 2000 1000")
+    db.execute("DELETE FROM tickets WHERE chat=?", (m.chat.id,))
+    db.commit()
+    c=cfg(m.chat.id)
+    c.update(active=True, paused=False, total=total,
+             maximum=maximum, next=1, counts={})
+    await m.answer(f"🎟 Розыгрыш запущен!\nБилетов: {total}\nМаксимум на человека: {maximum}\n1 сообщение = 1 билет.")
+
+@dp.message(Command("tickets_pause"))
+async def tickets_pause(m):
+    if await admin(m):
+        cfg(m.chat.id)["paused"]=True
+        await m.reply("⏸ Выдача билетов приостановлена.")
+
+@dp.message(Command("tickets_resume"))
+async def tickets_resume(m):
+    if await admin(m):
+        cfg(m.chat.id)["paused"]=False
+        await m.reply("▶️ Выдача билетов возобновлена.")
+
+@dp.message(Command("tickets_stop"))
+async def tickets_stop(m):
+    if await admin(m):
+        cfg(m.chat.id)["active"]=False
+        await m.reply("🛑 Выдача билетов остановлена.")
+
+@dp.message(Command("tickets_status"))
+async def tickets_status(m):
+    c=cfg(m.chat.id)
+    await m.reply(f"Выдано: {c['next']-1}/{c['total']}\nОсталось: {max(0,c['total']-c['next']+1)}")
+
+@dp.message(Command("tickets_draw"))
+async def tickets_draw(m):
+    if not await admin(m): return
+    rows=db.execute("SELECT number,user,name FROM tickets WHERE chat=?", (m.chat.id,)).fetchall()
+    if not rows: return await m.reply("Билетов пока нет.")
+    n,u,name=random.choice(rows)
+    cfg(m.chat.id)["active"]=False
+    await m.answer(f"🎉 ПОБЕДИТЕЛЬ!\n🎟 Билет №{n}\n👤 {name}\nID: {u}")
+
+@dp.message(Command("silence_start"))
+async def silence_start(m):
+    if not await admin(m): return
+    a=(m.text or "").split()
+    try:
+        minutes=int(a[1]) if len(a)>1 else 5
+        if not 1<=minutes<=1440: raise ValueError
+    except ValueError:
+        return await m.reply("Формат: /silence_start 5")
+    c=cfg(m.chat.id)
+    c.update(silence=True, paused=False, minutes=minutes)
+    timers.pop(m.chat.id,None)
+    await m.answer(f"⏱ Конкурс тишины запущен на {minutes} минут!")
+
+@dp.message(Command("silence_stop"))
+async def silence_stop(m):
+    if await admin(m):
+        cfg(m.chat.id)["silence"]=False
+        timers.pop(m.chat.id,None)
+        await m.reply("Конкурс тишины остановлен.")
+
+@dp.message(Command("casino_start"))
+async def casino_start(m):
+    if await admin(m):
+        cfg(m.chat.id)["casino"]=True
+        await m.answer("🎰 Конкурс 777 запущен! Бросайте 🎰 в чат.")
+
+@dp.message(Command("casino_stop"))
+async def casino_stop(m):
+    if await admin(m):
+        cfg(m.chat.id)["casino"]=False
+        await m.reply("Конкурс 777 остановлен.")
+
+@dp.message(Command("pause"))
+async def pause(m):
+    if not await admin(m): return
+    a=(m.text or "").split()
+    try:
+        mins=int(a[1]) if len(a)>1 else 30
+        if mins<1: raise ValueError
+    except ValueError:
+        return await m.reply("Формат: /pause 30")
+    c=cfg(m.chat.id)
+    c["paused"]=True
+    c["pause_end"]=datetime.now(timezone.utc)+timedelta(minutes=mins)
+    await m.answer(f"⏸ Перерыв на {mins} минут. Возобновление автоматически.")
+    await asyncio.sleep(mins*60)
+    if c["paused"]:
+        c["paused"]=False
+        await bot.send_message(m.chat.id,"▶️ Перерыв окончен!")
+
+@dp.message(Command("resume"))
+async def resume(m):
+    if await admin(m):
+        cfg(m.chat.id)["paused"]=False
+        await m.reply("▶️ Работа возобновлена.")
+
+@dp.message()
+async def messages(m):
+    if m.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    if not m.from_user or m.from_user.is_bot:
+        return
+    if m.text and m.text.startswith("/"):
+        return
+
+    c=cfg(m.chat.id)
+    name=m.from_user.full_name
+
+    if c["active"] and not c["paused"] and c["next"]<=c["total"]:
+        counts=c.setdefault("counts",{})
+        count=counts.get(m.from_user.id,0)
+        if count<c["maximum"]:
+            number=c["next"]
+            db.execute("INSERT INTO tickets VALUES(?,?,?,?)",
+                       (m.chat.id,number,m.from_user.id,name))
+            db.commit()
+            counts[m.from_user.id]=count+1
+            c["next"]+=1
+            remaining=c["total"]-number
+            await m.reply(
+                f"🎟 {name}, твой билет №{number}!\n"
+                f"Твоих билетов: {count+1}\n"
+                f"Осталось билетов: {remaining}"
+            )
+            if remaining==0:
+                c["active"]=False
+                await bot.send_message(m.chat.id,"🎟 Все билеты розданы!")
+
+    if c["silence"] and not c["paused"]:
+        timers[m.chat.id]=m.from_user.id
+        old=timers.get(("task",m.chat.id))
+        if old: old.cancel()
+        deadline=datetime.now(timezone.utc)+timedelta(minutes=c["minutes"])
+        task=asyncio.create_task(silence_winner(
+            m.chat.id,m.from_user.id,name,deadline))
+        timers[("task",m.chat.id)]=task
+
+    if c["casino"] and not c["paused"] and m.dice and m.dice.emoji=="🎰":
+        if m.dice.value==64:
+            c["casino"]=False
+            await m.reply(f"🎉 777! Победитель: {name}")
+
+async def main():
+    await dp.start_polling(bot)
+
+if __name__=="__main__":
+    asyncio.run(main())
