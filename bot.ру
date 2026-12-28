@@ -1,229 +1,482 @@
-
 import asyncio
+import os
 import random
 import sqlite3
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import Message
-from aiogram.enums import ChatType
-import os
 
 TOKEN = os.getenv("BOT_TOKEN")
+DB_PATH = os.getenv("DB_PATH", "lucky_giveaway.sqlite3")
 if not TOKEN:
-    raise RuntimeError("BOT_TOKEN is missing")
+    raise RuntimeError("Укажи BOT_TOKEN в переменных окружения Render.")
 
 bot = Bot(TOKEN)
 dp = Dispatcher()
-db = sqlite3.connect("lucky.db")
-db.execute("""CREATE TABLE IF NOT EXISTS tickets(
-    chat INTEGER, number INTEGER, user INTEGER, name TEXT
-)""")
-db.commit()
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA busy_timeout=5000")
 
-settings = {}
-timers = {}
+def init_db():
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS events (
+        chat_id INTEGER PRIMARY KEY,
+        mode TEXT NOT NULL,
+        prize TEXT NOT NULL,
+        stock INTEGER NOT NULL,
+        initial_stock INTEGER NOT NULL,
+        price REAL NOT NULL DEFAULT 0,
+        duration_seconds INTEGER NOT NULL,
+        ends_at REAL,
+        remaining_seconds REAL,
+        paused INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1,
+        ticket_limit INTEGER NOT NULL DEFAULT 0,
+        next_ticket INTEGER NOT NULL DEFAULT 1,
+        break_until REAL,
+        created_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id INTEGER NOT NULL,
+        event_key REAL NOT NULL,
+        ticket_no INTEGER,
+        user_id INTEGER NOT NULL,
+        username TEXT,
+        full_name TEXT,
+        entry_type TEXT NOT NULL DEFAULT 'message'
+    );
+    CREATE INDEX IF NOT EXISTS idx_entries_event ON entries(chat_id, event_key);
+    """)
+    db.commit()
 
-def cfg(chat):
-    if chat not in settings:
-        settings[chat] = {
-            "active": False, "paused": False,
-            "total": 2000, "maximum": 1000,
-            "next": 1, "silence": False,
-            "minutes": 5, "casino": False
-        }
-    return settings[chat]
+def current_event(chat_id):
+    return db.execute("SELECT * FROM events WHERE chat_id=?", (chat_id,)).fetchone()
 
-async def admin(m):
-    if m.chat.type == ChatType.PRIVATE:
-        return True
-    member = await bot.get_chat_member(m.chat.id, m.from_user.id)
-    return member.status in ("creator", "administrator")
+def is_group(message):
+    return message.chat.type in ("group", "supergroup")
 
-async def silence_winner(chat, user, name, deadline):
-    await asyncio.sleep(max(0, (deadline-datetime.now(timezone.utc)).total_seconds()))
-    c = cfg(chat)
-    if c["silence"] and not c["paused"] and timers.get(chat) == user:
-        c["silence"] = False
-        await bot.send_message(chat, f"🏆 Победитель: {name}!\n5 минут тишины завершились.")
+async def is_admin(message: Message):
+    if not is_group(message) or not message.from_user:
+        return False
+    try:
+        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+        return member.status in ("creator", "administrator")
+    except Exception:
+        return False
+
+async def require_admin(message):
+    if not await is_admin(message):
+        await message.reply("Эта команда доступна только администраторам группы.")
+        return False
+    return True
+
+def entry_count(chat_id, event_key):
+    return db.execute(
+        "SELECT COUNT(*) AS n FROM entries WHERE chat_id=? AND event_key=?",
+        (chat_id, event_key)
+    ).fetchone()["n"]
+
+def user_entry_count(chat_id, event_key, user_id):
+    return db.execute(
+        "SELECT COUNT(*) AS n FROM entries WHERE chat_id=? AND event_key=? AND user_id=?",
+        (chat_id, event_key, user_id)
+    ).fetchone()["n"]
+
+def fmt_price(value):
+    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+def event_announcement(mode, prize, stock, price, minutes, ticket_limit):
+    mode_names = {
+        "messages": "Сообщения",
+        "slots": "🎰 Слоты 777",
+        "tickets": "🎟 Билеты"
+    }
+    lines = [
+        "🎁 **LUCKY GIFT — ИВЕНТ НАЧАЛСЯ!**",
+        f"🏆 Приз: **{prize}**",
+        f"🎁 Подарков в банке: **{stock}**",
+        f"🎮 Режим: **{mode_names[mode]}**",
+        f"⏳ Продолжительность: **{minutes} мин.**"
+    ]
+    if mode in ("messages", "tickets"):
+        lines.append(f"💬 Цена участия за сообщение: **{fmt_price(price)}**")
+    if mode == "tickets" and ticket_limit:
+        lines.append(f"🎟 Всего билетов: **{ticket_limit}**")
+    if mode == "slots":
+        lines.append("🎰 Для победы нужно выбросить 777.")
+    lines.append("\nУдачи всем! ❤️")
+    return "\n".join(lines)
+
+async def finish_event(chat_id, reason="Время ивента закончилось."):
+    ev = current_event(chat_id)
+    if not ev or not ev["active"]:
+        return
+    db.execute("UPDATE events SET active=0, paused=0, break_until=NULL WHERE chat_id=?", (chat_id,))
+    db.commit()
+    await bot.send_message(chat_id, f"⏰ **Ивент завершён!**\n{reason}\n🏆 Приз: {ev['prize']}\n🎁 Осталось подарков: {ev['stock']}", parse_mode="Markdown")
+
+async def timer_loop():
+    while True:
+        now = time.time()
+        rows = db.execute("SELECT chat_id, ends_at, active, paused, remaining_seconds, break_until FROM events WHERE active=1").fetchall()
+        for row in rows:
+            if row["paused"] and row["break_until"] is not None and row["break_until"] <= now:
+                new_end = now + (row["remaining_seconds"] or 0)
+                db.execute(
+                    "UPDATE events SET paused=0, ends_at=?, break_until=NULL WHERE chat_id=?",
+                    (new_end, row["chat_id"])
+                )
+                db.commit()
+                await bot.send_message(row["chat_id"], "▶️ Перерыв закончился! Ивент автоматически продолжен.")
+            elif not row["paused"] and row["ends_at"] is not None and row["ends_at"] <= now:
+                await finish_event(row["chat_id"])
+        await asyncio.sleep(2)
 
 @dp.message(Command("start"))
-async def start(m):
-    await m.answer("🎁 Lucky Bot Giveaway!\nНапиши /help для команд.")
-
-@dp.message(Command("help"))
-async def help(m):
-    await m.answer(
-        "🎁 Lucky Bot Giveaway\n\n"
-        "/tickets_start 2000 1000 — билеты\n"
-        "/tickets_pause — пауза билетов\n"
-        "/tickets_resume — продолжить\n"
-        "/tickets_stop — остановить\n"
-        "/tickets_draw — выбрать победителя\n"
-        "/tickets_status — статистика\n"
-        "/silence_start 5 — конкурс тишины\n"
-        "/silence_stop — остановить\n"
-        "/casino_start — конкурс 777\n"
-        "/casino_stop — остановить\n"
-        "/pause 30 — перерыв на 30 минут\n"
-        "/resume — продолжить"
+async def cmd_start(message: Message):
+    await message.answer(
+        "🎁 Lucky Gift Giveaway\n\n"
+        "Команды администратора (используй в группе):\n"
+        "/lot режим | приз | подарки | цена_сообщения | минуты | лимит_билетов\n"
+        "Режимы: messages, slots, tickets\n"
+        "Пример: /lot tickets | Новый мишка | 10 | 3 | 5 | 2000\n\n"
+        "/eventstatus — статус ивента\n"
+        "/stock N — изменить остаток подарков\n"
+        "/price N — изменить цену сообщения\n"
+        "/duration N — изменить оставшееся время в минутах\n"
+        "/draw — выбрать одного победителя (режимы messages/tickets)\n"
+        "/eventstop — завершить ивент\n"
+        "/pause и /resume — пауза и продолжение\n"
+        "/break N — перерыв на N минут\n\n"
+        "Цена сообщения отображается и считается ботом как указанная тобой стоимость. "
+        "Бот не списывает Telegram Stars и не принимает оплату автоматически."
     )
 
-@dp.message(Command("tickets_start"))
-async def tickets_start(m):
-    if not await admin(m): return
-    a = (m.text or "").split()
+@dp.message(Command("lot"))
+async def cmd_lot(message: Message):
+    if not await require_admin(message):
+        return
+    raw = (message.text or "").partition(" ")[2]
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 5:
+        await message.reply(
+            "Формат:\n/lot режим | приз | подарки | цена_сообщения | минуты | лимит_билетов\n"
+            "Пример:\n/lot tickets | Новый мишка | 10 | 3 | 5 | 2000"
+        )
+        return
+    mode, prize = parts[0].lower(), parts[1]
+    if mode not in ("messages", "slots", "tickets") or not prize:
+        await message.reply("Режим должен быть messages, slots или tickets. Укажи название приза.")
+        return
     try:
-        total = int(a[1]) if len(a)>1 else 2000
-        maximum = int(a[2]) if len(a)>2 else 1000
-        if total < 1 or maximum < 1: raise ValueError
+        stock = int(parts[2])
+        price = float(parts[3].replace(",", "."))
+        minutes = int(parts[4])
+        ticket_limit = int(parts[5]) if len(parts) > 5 and parts[5] else 0
+        if stock < 1 or price < 0 or minutes < 1 or ticket_limit < 0:
+            raise ValueError
+        if mode == "tickets" and ticket_limit < 1:
+            raise ValueError
     except ValueError:
-        return await m.reply("Формат: /tickets_start 2000 1000")
-    db.execute("DELETE FROM tickets WHERE chat=?", (m.chat.id,))
+        await message.reply("Проверь числа: подарки и минуты должны быть больше нуля; цена и лимит не могут быть отрицательными. Для tickets нужен лимит билетов.")
+        return
+
+    chat_id = message.chat.id
+    old = current_event(chat_id)
+    if old and old["active"]:
+        await message.reply("Сначала заверши текущий ивент командой /eventstop.")
+        return
+    now = time.time()
+    ends_at = now + minutes * 60
+    db.execute("DELETE FROM entries WHERE chat_id=?", (chat_id,))
+    db.execute("""
+        INSERT INTO events(chat_id,mode,prize,stock,initial_stock,price,duration_seconds,
+                           ends_at,remaining_seconds,paused,active,ticket_limit,next_ticket,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,0,1,?,1,?)
+        ON CONFLICT(chat_id) DO UPDATE SET
+          mode=excluded.mode, prize=excluded.prize, stock=excluded.stock,
+          initial_stock=excluded.initial_stock, price=excluded.price,
+          duration_seconds=excluded.duration_seconds, ends_at=excluded.ends_at,
+          remaining_seconds=excluded.remaining_seconds, paused=0, active=1,
+          ticket_limit=excluded.ticket_limit, next_ticket=1, created_at=excluded.created_at
+    """, (chat_id, mode, prize, stock, stock, price, minutes*60, ends_at, minutes*60, ticket_limit, now))
     db.commit()
-    c=cfg(m.chat.id)
-    c.update(active=True, paused=False, total=total,
-             maximum=maximum, next=1, counts={})
-    await m.answer(f"🎟 Розыгрыш запущен!\nБилетов: {total}\nМаксимум на человека: {maximum}\n1 сообщение = 1 билет.")
+    await message.answer(
+        event_announcement(mode, prize, stock, price, minutes, ticket_limit),
+        parse_mode="Markdown"
+    )
 
-@dp.message(Command("tickets_pause"))
-async def tickets_pause(m):
-    if await admin(m):
-        cfg(m.chat.id)["paused"]=True
-        await m.reply("⏸ Выдача билетов приостановлена.")
+@dp.message(Command("eventstatus"))
+async def cmd_eventstatus(message: Message):
+    ev = current_event(message.chat.id)
+    if not ev:
+        await message.answer("Ивент ещё не создавался.")
+        return
+    count = entry_count(message.chat.id, ev["created_at"])
+    left = ev["remaining_seconds"] if ev["paused"] else max(0, (ev["ends_at"] or time.time()) - time.time())
+    minutes_left = int((left + 59) // 60)
+    await message.answer(
+        f"🎁 Приз: {ev['prize']}\n"
+        f"🎁 Подарков в банке: {ev['stock']}/{ev['initial_stock']}\n"
+        f"💬 Участий/бросков: {count}\n"
+        f"💰 Цена сообщения: {fmt_price(ev['price'])}\n"
+        f"⏳ Осталось: {minutes_left} мин.\n"
+        f"Статус: {'пауза' if ev['paused'] else ('активен' if ev['active'] else 'завершён')}"
+    )
 
-@dp.message(Command("tickets_resume"))
-async def tickets_resume(m):
-    if await admin(m):
-        cfg(m.chat.id)["paused"]=False
-        await m.reply("▶️ Выдача билетов возобновлена.")
+@dp.message(Command("stock"))
+async def cmd_stock(message: Message):
+    if not await require_admin(message): return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) < 0:
+        await message.reply("Использование: /stock 10")
+        return
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"]:
+        await message.reply("Нет активного ивента.")
+        return
+    db.execute("UPDATE events SET stock=? WHERE chat_id=?", (int(parts[1]), message.chat.id))
+    db.commit()
+    await message.answer(f"🎁 Остаток подарков изменён: {parts[1]}.")
 
-@dp.message(Command("tickets_stop"))
-async def tickets_stop(m):
-    if await admin(m):
-        cfg(m.chat.id)["active"]=False
-        await m.reply("🛑 Выдача билетов остановлена.")
-
-@dp.message(Command("tickets_status"))
-async def tickets_status(m):
-    c=cfg(m.chat.id)
-    await m.reply(f"Выдано: {c['next']-1}/{c['total']}\nОсталось: {max(0,c['total']-c['next']+1)}")
-
-@dp.message(Command("tickets_draw"))
-async def tickets_draw(m):
-    if not await admin(m): return
-    rows=db.execute("SELECT number,user,name FROM tickets WHERE chat=?", (m.chat.id,)).fetchall()
-    if not rows: return await m.reply("Билетов пока нет.")
-    n,u,name=random.choice(rows)
-    cfg(m.chat.id)["active"]=False
-    await m.answer(f"🎉 ПОБЕДИТЕЛЬ!\n🎟 Билет №{n}\n👤 {name}\nID: {u}")
-
-@dp.message(Command("silence_start"))
-async def silence_start(m):
-    if not await admin(m): return
-    a=(m.text or "").split()
+@dp.message(Command("price"))
+async def cmd_price(message: Message):
+    if not await require_admin(message): return
+    parts = (message.text or "").split()
+    if len(parts) != 2:
+        await message.reply("Использование: /price 3")
+        return
     try:
-        minutes=int(a[1]) if len(a)>1 else 5
-        if not 1<=minutes<=1440: raise ValueError
+        value = float(parts[1].replace(",", "."))
+        if value < 0: raise ValueError
     except ValueError:
-        return await m.reply("Формат: /silence_start 5")
-    c=cfg(m.chat.id)
-    c.update(silence=True, paused=False, minutes=minutes)
-    timers.pop(m.chat.id,None)
-    await m.answer(f"⏱ Конкурс тишины запущен на {minutes} минут!")
+        await message.reply("Цена должна быть числом не меньше нуля.")
+        return
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"]:
+        await message.reply("Нет активного ивента.")
+        return
+    db.execute("UPDATE events SET price=? WHERE chat_id=?", (value, message.chat.id))
+    db.commit()
+    await message.answer(f"Цена за сообщение теперь {fmt_price(value)}.")
 
-@dp.message(Command("silence_stop"))
-async def silence_stop(m):
-    if await admin(m):
-        cfg(m.chat.id)["silence"]=False
-        timers.pop(m.chat.id,None)
-        await m.reply("Конкурс тишины остановлен.")
+@dp.message(Command("duration"))
+async def cmd_duration(message: Message):
+    if not await require_admin(message): return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) < 1:
+        await message.reply("Использование: /duration 3 (минуты)")
+        return
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"]:
+        await message.reply("Нет активного ивента.")
+        return
+    seconds = int(parts[1]) * 60
+    now = time.time()
+    if ev["paused"]:
+        db.execute("UPDATE events SET duration_seconds=?, remaining_seconds=?, ends_at=NULL WHERE chat_id=?",
+                   (seconds, seconds, message.chat.id))
+    else:
+        db.execute("UPDATE events SET duration_seconds=?, remaining_seconds=?, ends_at=? WHERE chat_id=?",
+                   (seconds, seconds, now + seconds, message.chat.id))
+    db.commit()
+    await message.answer(f"⏳ Время ивента установлено: {parts[1]} мин.")
 
-@dp.message(Command("casino_start"))
-async def casino_start(m):
-    if await admin(m):
-        cfg(m.chat.id)["casino"]=True
-        await m.answer("🎰 Конкурс 777 запущен! Бросайте 🎰 в чат.")
+@dp.message(Command("draw"))
+async def cmd_draw(message: Message):
+    if not await require_admin(message): return
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"] or ev["mode"] == "slots":
+        await message.reply("Команда /draw доступна для активных режимов messages и tickets.")
+        return
+    if ev["stock"] <= 0:
+        await message.reply("Подарки закончились.")
+        return
+    rows = db.execute(
+        "SELECT * FROM entries WHERE chat_id=? AND event_key=?",
+        (message.chat.id, ev["created_at"])
+    ).fetchall()
+    if not rows:
+        await message.reply("Пока нет участников.")
+        return
+    winner = random.choice(rows)
+    new_stock = ev["stock"] - 1
+    db.execute("UPDATE events SET stock=? WHERE chat_id=?", (new_stock, message.chat.id))
+    db.execute("DELETE FROM entries WHERE id=?", (winner["id"],))
+    db.commit()
+    name = f"@{winner['username']}" if winner["username"] else winner["full_name"]
+    await message.answer(
+        f"🏆 **ПОБЕДИТЕЛЬ LUCKY GIFT!**\n"
+        f"🎁 Приз: **{ev['prize']}**\n"
+        f"👤 Победитель: {name}\n"
+        f"🎟 Номер билета: {winner['ticket_no'] or '—'}\n"
+        f"🎁 Подарков осталось: **{new_stock}**",
+        parse_mode="Markdown"
+    )
+    if new_stock == 0:
+        await finish_event(message.chat.id, "Все подарки разыграны.")
 
-@dp.message(Command("casino_stop"))
-async def casino_stop(m):
-    if await admin(m):
-        cfg(m.chat.id)["casino"]=False
-        await m.reply("Конкурс 777 остановлен.")
+@dp.message(Command("eventstop"))
+async def cmd_eventstop(message: Message):
+    if not await require_admin(message): return
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"]:
+        await message.reply("Активного ивента нет.")
+        return
+    await finish_event(message.chat.id, "Ивент остановлен администратором.")
 
 @dp.message(Command("pause"))
-async def pause(m):
-    if not await admin(m): return
-    a=(m.text or "").split()
-    try:
-        mins=int(a[1]) if len(a)>1 else 30
-        if mins<1: raise ValueError
-    except ValueError:
-        return await m.reply("Формат: /pause 30")
-    c=cfg(m.chat.id)
-    c["paused"]=True
-    c["pause_end"]=datetime.now(timezone.utc)+timedelta(minutes=mins)
-    await m.answer(f"⏸ Перерыв на {mins} минут. Возобновление автоматически.")
-    await asyncio.sleep(mins*60)
-    if c["paused"]:
-        c["paused"]=False
-        await bot.send_message(m.chat.id,"▶️ Перерыв окончен!")
+async def cmd_pause(message: Message):
+    if not await require_admin(message): return
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"]:
+        await message.reply("Нет активного ивента.")
+        return
+    if ev["paused"]:
+        await message.reply("Ивент уже на паузе.")
+        return
+    remaining = max(0, ev["ends_at"] - time.time())
+    db.execute("UPDATE events SET paused=1, remaining_seconds=?, ends_at=NULL, break_until=NULL WHERE chat_id=?",
+               (remaining, message.chat.id))
+    db.commit()
+    await message.answer(f"⏸ Ивент на паузе. Осталось {int((remaining+59)//60)} мин.")
 
 @dp.message(Command("resume"))
-async def resume(m):
-    if await admin(m):
-        cfg(m.chat.id)["paused"]=False
-        await m.reply("▶️ Работа возобновлена.")
+async def cmd_resume(message: Message):
+    if not await require_admin(message): return
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"] or not ev["paused"]:
+        await message.reply("Нет ивента на паузе.")
+        return
+    ends_at = time.time() + ev["remaining_seconds"]
+    db.execute("UPDATE events SET paused=0, ends_at=?, break_until=NULL WHERE chat_id=?", (ends_at, message.chat.id))
+    db.commit()
+    await message.answer("▶️ Ивент продолжен.")
+
+@dp.message(Command("break"))
+async def cmd_break(message: Message):
+    if not await require_admin(message): return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) < 1:
+        await message.reply("Использование: /break 2 (минуты)")
+        return
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"]:
+        await message.reply("Нет активного ивента.")
+        return
+    if not ev["paused"]:
+        remaining = max(0, ev["ends_at"] - time.time())
+    else:
+        remaining = ev["remaining_seconds"] or 0
+    until = time.time() + int(parts[1]) * 60
+    db.execute(
+        "UPDATE events SET paused=1, remaining_seconds=?, ends_at=NULL, break_until=? WHERE chat_id=?",
+        (remaining, until, message.chat.id)
+    )
+    db.commit()
+    await message.answer(f"⏸ Перерыв на {parts[1]} мин. После него ивент продолжится автоматически.")
+
+@dp.message(F.dice.emoji == "🎰")
+async def on_slots(message: Message):
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"] or ev["paused"] or ev["mode"] != "slots":
+        return
+    if ev["stock"] <= 0:
+        await finish_event(message.chat.id, "Подарки закончились.")
+        return
+    if message.dice and message.dice.value == 64:
+        new_stock = ev["stock"] - 1
+        db.execute("UPDATE events SET stock=? WHERE chat_id=?", (new_stock, message.chat.id))
+        db.commit()
+        winner = message.from_user.full_name if message.from_user else "Участник"
+        await message.answer(
+            f"🎉 **777 — ДЖЕКПОТ!**\n"
+            f"🏆 Победитель: {winner}\n"
+            f"🎁 Приз: **{ev['prize']}**\n"
+            f"🎁 Подарков осталось: **{new_stock}**",
+            parse_mode="Markdown"
+        )
+        if new_stock == 0:
+            await finish_event(message.chat.id, "Все подарки выиграны.")
+    else:
+        await message.reply("🎰 Не повезло! Это не 777.")
 
 @dp.message()
-async def messages(m):
-    if m.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+async def count_messages(message: Message):
+    if not is_group(message) or not message.from_user or message.from_user.is_bot:
         return
-    if not m.from_user or m.from_user.is_bot:
+    if message.text and message.text.startswith("/"):
         return
-    if m.text and m.text.startswith("/"):
+    ev = current_event(message.chat.id)
+    if not ev or not ev["active"] or ev["paused"] or ev["mode"] not in ("messages", "tickets"):
         return
-
-    c=cfg(m.chat.id)
-    name=m.from_user.full_name
-
-    if c["active"] and not c["paused"] and c["next"]<=c["total"]:
-        counts=c.setdefault("counts",{})
-        count=counts.get(m.from_user.id,0)
-        if count<c["maximum"]:
-            number=c["next"]
-            db.execute("INSERT INTO tickets VALUES(?,?,?,?)",
-                       (m.chat.id,number,m.from_user.id,name))
-            db.commit()
-            counts[m.from_user.id]=count+1
-            c["next"]+=1
-            remaining=c["total"]-number
-            await m.reply(
-                f"🎟 {name}, твой билет №{number}!\n"
-                f"Твоих билетов: {count+1}\n"
-                f"Осталось билетов: {remaining}"
-            )
-            if remaining==0:
-                c["active"]=False
-                await bot.send_message(m.chat.id,"🎟 Все билеты розданы!")
-
-    if c["silence"] and not c["paused"]:
-        timers[m.chat.id]=m.from_user.id
-        old=timers.get(("task",m.chat.id))
-        if old: old.cancel()
-        deadline=datetime.now(timezone.utc)+timedelta(minutes=c["minutes"])
-        task=asyncio.create_task(silence_winner(
-            m.chat.id,m.from_user.id,name,deadline))
-        timers[("task",m.chat.id)]=task
-
-    if c["casino"] and not c["paused"] and m.dice and m.dice.emoji=="🎰":
-        if m.dice.value==64:
-            c["casino"]=False
-            await m.reply(f"🎉 777! Победитель: {name}")
+    if ev["stock"] <= 0:
+        return
+    if ev["mode"] == "tickets" and ev["ticket_limit"] and ev["next_ticket"] > ev["ticket_limit"]:
+        return
+    chat_id = message.chat.id
+    event_key = ev["created_at"]
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        fresh = current_event(chat_id)
+        if not fresh or not fresh["active"] or fresh["paused"]:
+            db.rollback()
+            return
+        if fresh["mode"] == "tickets" and fresh["ticket_limit"] and fresh["next_ticket"] > fresh["ticket_limit"]:
+            db.rollback()
+            return
+        if fresh["mode"] == "tickets":
+            already = db.execute(
+                "SELECT COUNT(*) AS n FROM entries WHERE chat_id=? AND event_key=? AND user_id=?",
+                (chat_id, event_key, message.from_user.id)
+            ).fetchone()["n"]
+            if already >= 1000:
+                db.rollback()
+                return
+        number = fresh["next_ticket"] if fresh["mode"] == "tickets" else None
+        db.execute(
+            "INSERT INTO entries(chat_id,event_key,ticket_no,user_id,username,full_name,entry_type) VALUES(?,?,?,?,?,?,?)",
+            (chat_id, event_key, number, message.from_user.id, message.from_user.username,
+             message.from_user.full_name, "message")
+        )
+        if number is not None:
+            db.execute("UPDATE events SET next_ticket=next_ticket+1 WHERE chat_id=?", (chat_id,))
+        db.commit()
+    except sqlite3.Error:
+        db.rollback()
+        return
+    total_user = user_entry_count(chat_id, event_key, message.from_user.id)
+    total_all = entry_count(chat_id, event_key)
+    cost = total_user * ev["price"]
+    if ev["mode"] == "tickets":
+        await message.reply(
+            f"🎟 Твой билет №{number}\n"
+            f"Билетов у тебя: {total_user}\n"
+            f"Твоя сумма по установленной цене: {fmt_price(cost)}\n"
+            f"Всего выдано: {total_all}/{ev['ticket_limit']}"
+        )
+    else:
+        await message.reply(
+            f"💬 Сообщение засчитано!\n"
+            f"Твоих участий: {total_user}\n"
+            f"Цена за сообщение: {fmt_price(ev['price'])}\n"
+            f"Сумма по установленной цене: {fmt_price(cost)}"
+        )
 
 async def main():
-    await dp.start_polling(bot)
+    init_db()
+    timer_task = asyncio.create_task(timer_loop())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        timer_task.cancel()
+        await bot.session.close()
+        db.close()
 
-if __name__=="__main__":
+if __name__ == "__main__":
     asyncio.run(main())
